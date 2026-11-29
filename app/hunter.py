@@ -946,7 +946,8 @@ class Hunter:
         if game is None:
             return 0
         update_id = game_id[:13] + "800"
-        queries = [words] if words else [matcher.search_term(game.name) or update_id]
+        # "Dungeons 4 - Nintendo Switch Edition": its releases are named "Dungeons 4 ...".
+        queries = [words] if words else [" ".join(matcher.without_platform(matcher.search_term(game.name).split())) or update_id]
         if not words and config.SEARCH_BY_TITLE_ID and update_id not in queries:
             queries.append(update_id)
         releases = []

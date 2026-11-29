@@ -2,6 +2,12 @@
 
 All changes per version. The version number is in `app/version.py`; each version has a section here and a release on GitHub.
 
+## [3.30.3] - 2026-11-29
+
+### Fixed
+
+- Such a game is now also searched without "Nintendo Switch" in the search words. Before, the indexers only returned releases that had all those words.
+
 ## [3.30.2] - 2026-11-29
 
 ### Fixed
