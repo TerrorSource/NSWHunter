@@ -195,6 +195,20 @@ def _includes_update(toks):
     return bool(includes and updates) and includes[0] < updates[0]
 
 
+def _without_platform(words):
+    """A name that ends in the platform ("Dungeons 4 - Nintendo Switch Edition", "FIFA 20
+    Nintendo Switch Legacy Edition"): releases leave the platform out ("Dungeons 4 ...")."""
+    for i in range(2, len(words) - 1):
+        if words[i:i + 2] != ["nintendo", "switch"]:
+            continue
+        after = words[i + 2:]
+        if after in ([], ["edition"]):
+            return words[:i]
+        if len(after) == 2 and after[1] == "edition":
+            return words[:i] + after  # "Legacy Edition" stays: it is the name of the edition
+    return words
+
+
 def _find_name(release_tokens, name_tokens):
     """(index, number of words) of the first place where the name's words appear in a row, or
     None. "Ragnarok / Rhapsody" is "Ragnarok and Rhapsody" in a release: an "and" there does not count."""
@@ -406,6 +420,8 @@ def _evaluate(game, title, published, vermap, want, dlc, seen, only_version, siz
         return Rejection("title ID of another game")
 
     name_tokens = [t for t, _, _ in tokens(clean(game.name))]
+    if name_tokens and _find_name(toks, name_tokens) is None:
+        name_tokens = _without_platform(name_tokens)
     rest = text
     name_match = None
     extras = []

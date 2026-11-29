@@ -2,6 +2,12 @@
 
 All changes per version. The version number is in `app/version.py`; each version has a section here and a release on GitHub.
 
+## [3.30.2] - 2026-11-29
+
+### Fixed
+
+- A game whose name ends in the platform, such as "Dungeons 4 - Nintendo Switch Edition", found none of its releases: they leave "Nintendo Switch" out of the name. The name without it now counts too.
+
 ## [3.30.1] - 2026-11-27
 
 ### Changed
