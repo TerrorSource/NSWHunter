@@ -14,6 +14,8 @@ services:
       - /tmp
     environment:
       - TZ=Etc/UTC
+      # Only behind a reverse proxy: the domain name you open the panel by, without https://
+      # - PANEL_HOSTS=nswhunter.example.com
     ports:
       - 3033:3033
     volumes:

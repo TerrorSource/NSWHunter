@@ -265,7 +265,10 @@ def origin(address):
 
 
 def panel_hosts():
-    return {h for h in PANEL_HOSTS.split(",") if h}
+    """The names of the panel, and always those of the environment too: who can only open the
+    panel by a name that is not in its settings yet, cannot add it there."""
+    names = PANEL_HOSTS + "," + env("PANEL_HOSTS").lower().replace(" ", "")
+    return {h for h in names.split(",") if h}
 
 
 def check_bound(new, clear):

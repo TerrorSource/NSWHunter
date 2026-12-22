@@ -2,6 +2,12 @@
 
 All changes per version. The version number is in `app/version.py`; each version has a section here and a release on GitHub.
 
+## [3.31.2] - 2026-12-22
+
+### Changed
+
+- The host names in the environment variable `PANEL_HOSTS` always work, next to the ones under Settings > General. Until now a saved setting, also an empty one, took their place, so the panel could not be opened by a new domain name from outside your network. `docker-compose.yml` has a line for it.
+
 ## [3.31.1] - 2026-12-22
 
 ### Security
