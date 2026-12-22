@@ -33,6 +33,7 @@ ELSEWHERE = ("is another DLC", "names no DLC", "names one DLC", "has the title I
 MAX_EVENTS = 1000
 SEARCHES_AT_ONCE = 3  # games searched by name at the same time
 OTHER_QUERIES = 4  # other ways to search for a game in one turn, when its name finds nothing (see other_queries)
+FTP_WAIT_HOURS = 24  # how long Automatic Download waits for the "-FTP" post of a release (see ftp_wait)
 MAX_QUIET_HOURS = 7 * 24  # the longest wait between two searches of a game for which nothing new is found
 COVER_ID = re.compile(r"[0-9A-F]{16}")
 # What a round is made of, as the Tasks page lists it: name -> how it is called there.
@@ -78,12 +79,21 @@ def published_date(release):
         return None
 
 
-def best_first(candidate, broken=None):
+def published_at(release):
+    """When a release was posted, in seconds; 0 if its indexer does not say."""
+    try:
+        at = datetime.datetime.fromisoformat(release.get("published") or "")
+    except ValueError:
+        return 0
+    return (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).timestamp()
+
+
+def best_first(candidate, risk=lambda title: 0):
     """Sort key: the highest score first, then the highest version, then the line of releases
-    (see release_line) with the fewest broken archives until now, then the newest post, then the
-    indexer with the highest priority in Prowlarr (the lowest number), then the one most people took."""
+    that fails least (see Hunter.risk), then the newest post, then the indexer with the highest
+    priority in Prowlarr (the lowest number), then the one most people took."""
     version = [-int(p) for p in (candidate.get("display_version") or "").split(".") if p.isdigit()]
-    return (-candidate.get("score", 0), (version + [0] * 4)[:4], (broken or {}).get(release_line(candidate.get("title") or ""), 0),
+    return (-candidate.get("score", 0), (version + [0] * 4)[:4], risk(candidate.get("title") or ""),
             -published_ordinal(candidate), priority_of(candidate), -(candidate.get("grabs") or 0))
 
 
@@ -97,11 +107,6 @@ def release_line(title):
     """The group of a release with where it was posted from: "SUXXORS-FTP" of "... NSW-SUXXORS-FTP".
     The same release is often posted twice, and only one of the two has a sound archive."""
     return (release_group(title) or "") + ("-FTP" if re.search(r"(?i)-ftp$", title.strip()) else "")
-
-
-def broken_archive(entry):
-    """Is this line of the History a download whose archive could not be unpacked?"""
-    return entry["kind"] == "failed" and "unpacking" in (entry.get("note") or "")
 
 
 def priority_of(release):
@@ -226,7 +231,7 @@ class Hunter:
                 self.state.update(json.load(f))
         except (FileNotFoundError, ValueError):
             pass  # made by an older version: they were in the state file
-        self.broken = collections.Counter(release_line(h["title"]) for h in self.history() if broken_archive(h))
+        self.tally()
         try:
             with open(config.VERSIONS_FILE) as f:
                 self.versions = json.load(f)
@@ -744,8 +749,34 @@ class Hunter:
         entry = {"at": int(time.time()), "kind": kind, "game_id": item["game_id"], "name": item["name"],
                  "what": self.what(item), "title": title, **more}
         self.state["history"] = [entry] + self.state.get("history", [])[:MAX_HISTORY - 1]
-        if broken_archive(entry):
-            self.broken[release_line(title)] += 1
+        self.tally()
+
+    def tally(self):
+        """How many releases of each line (see release_line) were sent and how many failed, by the History."""
+        self.sent_of, self.failed_of = (collections.Counter(release_line(h["title"]) for h in self.history() if h["kind"] == kind)
+                                        for kind in ("grabbed", "failed"))
+
+    def risk(self, title):
+        """The share of the releases of this line that failed, in tenths. One half for a line of
+        which nothing was sent yet, and close to that after only a few."""
+        line = release_line(title)
+        return round((self.failed_of[line] + 1) / (self.sent_of[line] + 2), 1)
+
+    def ftp_wait(self, item, release):
+        """Until when Automatic Download leaves this release of an item, or 0. Some groups post a
+        usenet release a second time, as "...-FTP", and that one fails less often. If so by the
+        History, the first post waits a day for the second; a click still sends it at once."""
+        if (release.get("protocol") or "usenet") != "usenet":
+            return 0
+        title = release["title"].strip()
+        if not self.sent_of[release_line(title + "-FTP")] or self.risk(title) <= self.risk(title + "-FTP"):
+            return 0  # also what is such a second post itself
+        second = matcher.same_release(title + "-FTP")
+        if any(matcher.same_release(r["title"]) == second for part in ("candidates", "rejected", "failed") for r in item.get(part, [])):
+            return 0  # it came already, and was sent or fell off
+        posted = published_at(release)
+        until = posted + FTP_WAIT_HOURS * 3600
+        return int(until) if posted <= time.time() < until else 0
 
     def arrive(self, item, grab, note=""):
         """Remember that what was sent is now in the library, for the panel."""
@@ -911,7 +942,7 @@ class Hunter:
             item["candidates"].remove(twin)
         rejected[:] = [r for r in rejected if matcher.same_release(r["title"]) != same]
         item["candidates"].append(result)
-        item["candidates"].sort(key=lambda c: best_first(c, self.broken))
+        item["candidates"].sort(key=lambda c: best_first(c, self.risk))
         del item["candidates"][MAX_CANDIDATES:]
         return result in item["candidates"] and not twin
 
@@ -1819,7 +1850,11 @@ class Hunter:
                 self.provider("CONNECTIONS", connection, False, str(e))
 
     def automatic(self, item):
-        """The candidate that may go out without a click, or None."""
+        """The candidate that goes out without a click in the next round, or None."""
+        return None if self.goes_later(item) else self.fit_to_send(item)
+
+    def fit_to_send(self, item):
+        """The candidate that may go out without a click, now or after ftp_wait, or None."""
         threshold = config.auto_min_score()
         if not threshold or not self.awaits(item):
             return None
@@ -1836,6 +1871,12 @@ class Hunter:
         if item["type"] == "game" and not config.AUTO_WISHLIST:
             return None  # a whole game of the wishlist waits for a click, unless asked otherwise
         return best
+
+    def goes_later(self, item):
+        """When a release goes out by itself after waiting for its second post (see ftp_wait),
+        or 0. Until then nobody is asked for a choice."""
+        release = self.fit_to_send(item)
+        return self.ftp_wait(item, release) if release else 0
 
     async def with_link(self, item, release):
         """A release that was kept without its download link (see without_link), with the link
@@ -2032,6 +2073,8 @@ class Hunter:
         for item in self.state["items"].values():
             if item["type"] != "game" or item.get("found_told") or not item["candidates"]:
                 continue
+            if self.goes_later(item):
+                continue
             if item["grab"] or not self.awaits(item):
                 item["found_told"] = True  # sent automatically, or nothing left to choose: said otherwise
                 continue
@@ -2058,7 +2101,7 @@ class Hunter:
         messages per round, the highest scores first, the rest in the next rounds."""
         connection = self.asker()
         waiting = [i for i in self.state["items"].values()
-                   if self.awaits(i) and i.get("asked") != self.untried(i)[0]["guid"]]
+                   if self.awaits(i) and not self.goes_later(i) and i.get("asked") != self.untried(i)[0]["guid"]]
         waiting.sort(key=lambda i: -self.untried(i)[0].get("score", 0))
         for n, item in enumerate(waiting[:MAX_ASKS]):
             if n:
@@ -2222,7 +2265,7 @@ class Hunter:
         async with self.lock:
             self.status.update(running=True, skipped=0)
             try:
-                waiting = sum(1 for i in self.state["items"].values() if self.awaits(i))
+                waiting = sum(1 for i in self.state["items"].values() if self.awaits(i) and not self.goes_later(i))
                 self.round_sent = 0  # what Automatic Download sent in this round (see backlog)
                 self.status["phase"] = "testing the connections"
                 await self.task("health", self.check_services())
@@ -2241,7 +2284,7 @@ class Hunter:
                 if self.working("DOWNLOAD_CLIENTS"):
                     self.status["phase"] = "sending"
                     await self.auto_grab(budget=config.MAX_GRABS_PER_RUN - self.round_sent)
-                now_waiting = sum(1 for i in self.state["items"].values() if self.awaits(i))
+                now_waiting = sum(1 for i in self.state["items"].values() if self.awaits(i) and not self.goes_later(i))
                 await self.tell_found()
                 if self.asking():
                     await self.ask()
@@ -2311,8 +2354,9 @@ class Hunter:
             shown["ladder"] = self.ladder_text(item["game_id"])
         if item["type"] == "game":
             shown["cover"] = bool(self.cover_address(item["game_id"]))
-        auto = self.automatic(item)
+        auto = self.fit_to_send(item)
         shown["auto_guid"] = auto["guid"] if auto else None
+        shown["auto_at"] = self.goes_later(item)
         if item["ignored"]:
             shown["status"] = "ignored"
         elif item["grab"]:

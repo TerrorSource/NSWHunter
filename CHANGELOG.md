@@ -2,6 +2,16 @@
 
 All changes per version. The version number is in `app/version.py`; each version has a section here and a release on GitHub.
 
+## [3.32.0] - 2026-12-22
+
+### Added
+
+- Some groups post a usenet release a second time, as "...-FTP", and that one fails less often. If your History shows that, Automatic Download waits for it up to a day after the first post, and then sends the first one after all. The panel shows when. A click still sends a release at once.
+
+### Changed
+
+- Of releases with the same score and version, the order looks at the share of the releases of a group that failed, no longer at the number of broken archives.
+
 ## [3.31.2] - 2026-12-22
 
 ### Changed
