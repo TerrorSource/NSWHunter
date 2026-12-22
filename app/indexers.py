@@ -52,6 +52,13 @@ def without_key(text, indexer):
     return text.replace(key, KEY) if len(key) >= 8 else text  # a shorter one would hit other text too
 
 
+def _link(text, indexer):
+    """A link or id as an indexer gave it, without the API key. What stands for the key is taken
+    out first: only where the key itself was may it be filled in again, so no feed can have it
+    sent to a place of its choice."""
+    return without_key(str(text).replace(KEY, ""), indexer)
+
+
 def in_categories(category, wanted):
     """Is a Newznab category one of the wanted ones? A main category (1000 = Console) covers
     its subcategories (1010-1990)."""
@@ -143,11 +150,11 @@ async def _prowlarr_search(session, indexer, query, protocol=None):
         if not filed_right(categories, indexer["categories"]):
             continue
         releases.append({
-            "guid": without_key(str(item["guid"]), indexer), "title": item["title"], "size": item.get("size") or 0,
+            "guid": _link(item["guid"], indexer), "title": item["title"], "size": item.get("size") or 0,
             "indexer": item.get("indexer") or "", "indexerId": item.get("indexerId"),
             "source": indexer["id"], "protocol": protocol, "seeders": item.get("seeders"),
             "published": item.get("publishDate") or "",
-            "downloadUrl": without_key(item.get("downloadUrl") or item.get("magnetUrl") or "", indexer),
+            "downloadUrl": _link(item.get("downloadUrl") or item.get("magnetUrl") or "", indexer),
             "infoUrl": item.get("infoUrl") or "", "grabs": item.get("grabs") or 0,
         })
     return releases
@@ -240,10 +247,10 @@ async def _newznab_search(session, indexer, query):
             published = ""
         size = attrs.get("size") or (enclosure.get("length") if enclosure is not None else 0) or 0
         releases.append({
-            "guid": without_key(guid, indexer), "title": title, "size": int(size) if str(size).isdigit() else 0,
+            "guid": _link(guid, indexer), "title": title, "size": int(size) if str(size).isdigit() else 0,
             "indexer": indexer["name"], "indexerId": None, "source": indexer["id"], "protocol": protocol,
             "seeders": int(attrs["seeders"]) if str(attrs.get("seeders", "")).isdigit() else None,
-            "published": published, "downloadUrl": without_key(urljoin(indexer["url"] + "/", link), indexer),
+            "published": published, "downloadUrl": _link(urljoin(indexer["url"] + "/", link), indexer),
             "infoUrl": item.findtext("comments") or "", "grabs": int(attrs["grabs"]) if str(attrs.get("grabs", "")).isdigit() else 0,
             # A direct indexer has the priority it was given in the settings.
             "priority": indexer.get("priority", 25),

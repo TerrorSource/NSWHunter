@@ -2,6 +2,12 @@
 
 All changes per version. The version number is in `app/version.py`; each version has a section here and a release on GitHub.
 
+## [3.31.1] - 2026-12-22
+
+### Security
+
+- 3.31.0 filled in the API key of an indexer in any link that asked for it. A hostile feed could so have the key sent to an address of its own, or give its own link for a release of another indexer with the same id. The key is now filled in only where the indexer itself had put it, and a link is only taken over from the same indexer. Do not use 3.31.0.
+
 ## [3.31.0] - 2026-12-22
 
 ### Security

@@ -65,6 +65,12 @@ def without_link(release):
     return {k: release.get(k) for k in RELEASE_FIELDS if k != "downloadUrl"}
 
 
+def same_origin(one, other):
+    """Is this the same release of the same indexer? Only then may one take the link of the
+    other: an id is what an indexer says it is, and a link gets the API key of its indexer."""
+    return all(one.get(k) == other.get(k) for k in ("guid", "source", "indexerId"))
+
+
 def published_date(release):
     try:
         return datetime.date.fromisoformat(release.get("published", "")[:10])
@@ -871,7 +877,8 @@ class Hunter:
             return False
         known = next((c for c in item["candidates"] if c["guid"] == release["guid"]), None)
         if known:
-            known["downloadUrl"] = release.get("downloadUrl") or known.get("downloadUrl")  # it may have been kept without
+            if same_origin(known, release) and release.get("downloadUrl"):
+                known["downloadUrl"] = release["downloadUrl"]  # it may have been kept without
             return False
         if self.failed_before(item, release):
             return False
@@ -1838,9 +1845,9 @@ class Hunter:
         for query in (release["title"], matcher.search_term(item["name"])):
             found, errors = await indexers.search_all(self.session, query, release.get("protocol") or "usenet")
             self.heard(errors)
-            twin = next((r for r in found if r["guid"] == release["guid"]), None)
+            twin = next((r for r in found if same_origin(r, release)), None)
             if twin:
-                return {**release, **{k: twin.get(k) for k in ("downloadUrl", "source", "indexerId")}}
+                return {**release, "downloadUrl": twin["downloadUrl"]}
         return release  # what sends it says that there is no link
 
     async def grab(self, key, guid, auto=False):
