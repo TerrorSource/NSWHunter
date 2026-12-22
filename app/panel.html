@@ -927,7 +927,7 @@ function wantedRow(game) {
     h("td", {class: "tight"}, h("span", {class: "label wide " + cls, title: statusTip(game, text)}, text),
       failed(game).length ? h("span", {class: "label error"}, failed(game).length + " failed") : null),
     h("td", {class: "tight", title: searched && !game.items.every(i => i.ignored || i.grab)
-        ? "Next automatic search: " + until(searched + state.settings.search_hours * 3600) : null}, searched ? ago(searched) : "never"),
+        ? "Next automatic search: " + until(Math.max(state.now, game.items[0].next_search)) : null}, searched ? ago(searched) : "never"),
     h("td", {}, h("div", {class: "acts"},
       ibtn("search", searching ? "Searching…" : "Automatic Search: look for this game on your indexers now", () => search(game), searching),
       ibtn("person", "Interactive Search: choose a release yourself", () => openGame(game.id)),
@@ -1613,7 +1613,7 @@ function renderStatus() {
       ["Version", state.version],
       ["Uptime", state.started ? lasting(state.now - state.started) : null],
       ["Last Round", st.running ? "busy: " + (st.phase || "…") : ago(st.last_run)],
-      ["Rounds", "every " + Math.round(state.settings.interval) + " minutes; every game is searched by name every " + state.settings.search_hours + " hours"],
+      ["Rounds", "every " + Math.round(state.settings.interval) + " minutes; a game is searched by name every " + state.settings.search_hours + " hours, less often while nothing new is found"],
       ["Automatic Download", state.settings.auto ? "from score " + state.settings.auto : "off: everything awaits your choice"],
       ["Library", plural(state.library.games, "game") + ", " + plural(state.library.updates, "update") + " missing"
         + (state.settings.dlc ? ", " + state.library.dlc + " DLC missing" : "")],

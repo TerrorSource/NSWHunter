@@ -19,7 +19,7 @@ NAME_RE = re.compile(r"nswhunter_backup_(scheduled|manual)_v[0-9.]+_\d{4}\.\d{2}
 ENCRYPTED = ".enc"
 MAGIC = b"NSWHUNTER-BACKUP-1\n"  # what an encrypted backup starts with; then the salt, the nonce, the rest
 MAX_BACKUP = 512 * 2**20
-MEMBERS = ("settings.json", "state.json")
+MEMBERS = ("settings.json", "state.json", "history.json")
 MAX_MEMBER = 256 * 2**20  # nothing in a backup is bigger: a zip that claims so is not one of ours
 
 

@@ -35,12 +35,21 @@ OTHER_CONSOLES = {
     1140,  # XBox One
     1180,  # PS4
 }
+# What stands in a link for the API key of its indexer: the key itself is filled in when the
+# link is followed (see fetch), so it is not in the state file nor in its backups.
+KEY = "{api_key}"
 ATTR = ("{http://www.newznab.com/DTD/2010/feeds/attributes/}attr", "{http://torznab.com/schemas/2015/feed}attr")
 
 
 def by_id(source):
     """The entry of the settings a release was found by, enabled or not; None if it is gone."""
     return next((i for i in config.providers("INDEXERS") if i["id"] == source), None)
+
+
+def without_key(text, indexer):
+    """A text without the API key of an indexer in it."""
+    key = indexer.get("api_key") or ""
+    return text.replace(key, KEY) if len(key) >= 8 else text  # a shorter one would hit other text too
 
 
 def in_categories(category, wanted):
@@ -134,11 +143,11 @@ async def _prowlarr_search(session, indexer, query, protocol=None):
         if not filed_right(categories, indexer["categories"]):
             continue
         releases.append({
-            "guid": item["guid"], "title": item["title"], "size": item.get("size") or 0,
+            "guid": without_key(str(item["guid"]), indexer), "title": item["title"], "size": item.get("size") or 0,
             "indexer": item.get("indexer") or "", "indexerId": item.get("indexerId"),
             "source": indexer["id"], "protocol": protocol, "seeders": item.get("seeders"),
             "published": item.get("publishDate") or "",
-            "downloadUrl": item.get("downloadUrl") or item.get("magnetUrl") or "",
+            "downloadUrl": without_key(item.get("downloadUrl") or item.get("magnetUrl") or "", indexer),
             "infoUrl": item.get("infoUrl") or "", "grabs": item.get("grabs") or 0,
         })
     return releases
@@ -231,10 +240,10 @@ async def _newznab_search(session, indexer, query):
             published = ""
         size = attrs.get("size") or (enclosure.get("length") if enclosure is not None else 0) or 0
         releases.append({
-            "guid": guid, "title": title, "size": int(size) if str(size).isdigit() else 0,
+            "guid": without_key(guid, indexer), "title": title, "size": int(size) if str(size).isdigit() else 0,
             "indexer": indexer["name"], "indexerId": None, "source": indexer["id"], "protocol": protocol,
             "seeders": int(attrs["seeders"]) if str(attrs.get("seeders", "")).isdigit() else None,
-            "published": published, "downloadUrl": urljoin(indexer["url"] + "/", link),
+            "published": published, "downloadUrl": without_key(urljoin(indexer["url"] + "/", link), indexer),
             "infoUrl": item.findtext("comments") or "", "grabs": int(attrs["grabs"]) if str(attrs.get("grabs", "")).isdigit() else 0,
             # A direct indexer has the priority it was given in the settings.
             "priority": indexer.get("priority", 25),
@@ -324,8 +333,11 @@ async def fetch(session, release):
         return await tg.fetch(release)
     address = release.get("downloadUrl") or ""
     indexer = by_id(release.get("source"))
-    if indexer is not None and indexer["type"] == "prowlarr" and address.startswith(("http://", "https://")):
-        address = _via_prowlarr(indexer, address)
+    if indexer is not None and address.startswith(("http://", "https://")):
+        if indexer["type"] == "prowlarr":
+            address = _via_prowlarr(indexer, address)
+        # Never in a magnet link: that names servers of others.
+        address = address.replace(KEY, indexer.get("api_key") or "")
     torrent = release.get("protocol") == "torrent"
     name = release.get("indexer") or (indexer["name"] if indexer else "the indexer")
     through = f" through {indexer['name']}" if indexer and indexer["type"] == "prowlarr" and indexer["name"] != name else ""

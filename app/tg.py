@@ -211,9 +211,9 @@ def results(text):
 
 async def search(query):
     """Releases for a query, in the shape of those of an indexer. Not for a title ID or nothing:
-    the bot knows names only."""
+    the bot knows names only. Nor for a name with "nsw": the name alone was asked before that."""
     query = str(query or "").strip()
-    if not query or TITLE_ID.fullmatch(query):
+    if not query or TITLE_ID.fullmatch(query) or query.endswith(" nsw"):
         return []
     if free_at():
         raise ServiceError(full_text())  # what it finds could not be downloaded today

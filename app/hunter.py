@@ -1,5 +1,6 @@
 """What NSWHunter does each round: read the library, look for releases, judge them, send them."""
 import asyncio
+import collections
 import datetime
 import hashlib
 import json
@@ -30,6 +31,9 @@ RELEASE_FIELDS = ("guid", "title", "size", "indexer", "indexerId", "published", 
 ELSEWHERE = ("is another DLC", "names no DLC", "names one DLC", "has the title ID of one DLC",
              "not DLC", "DLC only", "title ID of another part")
 MAX_EVENTS = 1000
+SEARCHES_AT_ONCE = 3  # games searched by name at the same time
+OTHER_QUERIES = 4  # other ways to search for a game in one turn, when its name finds nothing (see other_queries)
+MAX_QUIET_HOURS = 7 * 24  # the longest wait between two searches of a game for which nothing new is found
 COVER_ID = re.compile(r"[0-9A-F]{16}")
 # What a round is made of, as the Tasks page lists it: name -> how it is called there.
 TASKS = {"health": "Check Health", "library": "Library Sync", "rss": "Rss Sync", "search": "Search Missing",
@@ -55,6 +59,12 @@ DEFAULT_PRIORITY = 25  # what Prowlarr gives an indexer that has none set
 log = logs.info
 
 
+def without_link(release):
+    """A release that fell off, as it is kept: without its download link, which is long and can
+    be looked up again (see Hunter.with_link)."""
+    return {k: release.get(k) for k in RELEASE_FIELDS if k != "downloadUrl"}
+
+
 def published_date(release):
     try:
         return datetime.date.fromisoformat(release.get("published", "")[:10])
@@ -62,17 +72,30 @@ def published_date(release):
         return None
 
 
-def best_first(candidate):
-    """Sort key: the highest score first, then the newest post, then the indexer with the
-    highest priority in Prowlarr (the lowest number), then the one most people took."""
-    return (-candidate.get("score", 0), -published_ordinal(candidate),
-            priority_of(candidate), -(candidate.get("grabs") or 0))
+def best_first(candidate, broken=None):
+    """Sort key: the highest score first, then the highest version, then the line of releases
+    (see release_line) with the fewest broken archives until now, then the newest post, then the
+    indexer with the highest priority in Prowlarr (the lowest number), then the one most people took."""
+    version = [-int(p) for p in (candidate.get("display_version") or "").split(".") if p.isdigit()]
+    return (-candidate.get("score", 0), (version + [0] * 4)[:4], (broken or {}).get(release_line(candidate.get("title") or ""), 0),
+            -published_ordinal(candidate), priority_of(candidate), -(candidate.get("grabs") or 0))
 
 
 def release_group(title):
     """The scene group of a Switch release: "VENOM" of "... Update v1.8.4 NSW-VENOM-FTP"."""
     found = re.search(r"(?i)(?<![0-9a-z])nsw[-_.]([0-9a-z]+)", title)
     return found.group(1).upper() if found else None
+
+
+def release_line(title):
+    """The group of a release with where it was posted from: "SUXXORS-FTP" of "... NSW-SUXXORS-FTP".
+    The same release is often posted twice, and only one of the two has a sound archive."""
+    return (release_group(title) or "") + ("-FTP" if re.search(r"(?i)-ftp$", title.strip()) else "")
+
+
+def broken_archive(entry):
+    """Is this line of the History a download whose archive could not be unpacked?"""
+    return entry["kind"] == "failed" and "unpacking" in (entry.get("note") or "")
 
 
 def priority_of(release):
@@ -121,6 +144,7 @@ class Hunter:
     def __init__(self, session):
         self.session = session
         self.lock = asyncio.Lock()  # one round or search at a time
+        self.sender = asyncio.Lock()  # the searches of a round send one after the other: they share its limit
         self.tell_later, self.dropped, self.finished = [], False, False  # of follow_grabs
         self.games = {}  # game id -> matcher.Game, only games that miss something
         self.files = {}  # game id -> where its files are, as the library names them; of every game
@@ -144,6 +168,7 @@ class Hunter:
             "items": {},  # key -> one missing update or DLC, with its candidates
             "searched": {},  # game id -> time of the last search by name
             "vermap": {},  # game id -> {"1.0.4": 262144}
+            "quiet": {},  # game id -> searches by name in a row that found nothing new (see turn)
             "seen": {},  # game id -> {"1.7.1": "2026-09-30"}: display versions and their first post
             "versions_source": "",
             "events": [],
@@ -162,6 +187,7 @@ class Hunter:
             "slm_wishes": [],  # the same, from the wishlist of Switch-library-manager-web (see read_slm_wishlist)
             "titles_fetched": 0,
         }
+        self.kept = None  # the newest lines of the Events and the History as they were saved last
         self.load()
 
     # ------------------------------------------------------------ state file
@@ -169,9 +195,16 @@ class Hunter:
     def load(self):
         try:
             with open(config.STATE_FILE) as f:
-                saved = json.load(f)
+                text = f.read()
+            for indexer in config.providers("INDEXERS"):
+                text = indexers.without_key(text, indexer)  # links kept by a version that left the key in
+            saved = json.loads(text)
+            ruled_out = saved.pop("ruled_out", {})
             self.state.update(saved)
             for item in self.state["items"].values():
+                if "ruled_out" in item:
+                    item["rejected"] = [{**ruled_out[guid], "reason": reason}
+                                        for guid, reason in item.pop("ruled_out") if guid in ruled_out]
                 for candidate in item.get("candidates", []):
                     candidate.setdefault("score", 0)  # judged again in the first round
                 for failed in item.get("failed", []):  # failed before the groups were kept
@@ -182,6 +215,12 @@ class Hunter:
                 self.state["searched"] = {}
         except (FileNotFoundError, ValueError):
             pass
+        try:
+            with open(config.HISTORY_FILE) as f:
+                self.state.update(json.load(f))
+        except (FileNotFoundError, ValueError):
+            pass  # made by an older version: they were in the state file
+        self.broken = collections.Counter(release_line(h["title"]) for h in self.history() if broken_archive(h))
         try:
             with open(config.VERSIONS_FILE) as f:
                 self.versions = json.load(f)
@@ -197,12 +236,29 @@ class Hunter:
 
     def save(self):
         os.makedirs(config.DATA_DIR, exist_ok=True)
-        tmp = config.STATE_FILE + ".tmp"
-        # Only for the owner: the download links in it hold the API key of Prowlarr.
+        # A release that fell off does so for every DLC of its game: its facts are kept once, and
+        # with each item only which release it is and why.
+        ruled_out, items = {}, {}
+        for key, item in self.state["items"].items():
+            for release in item.get("rejected", []):
+                ruled_out.setdefault(release["guid"], {k: v for k, v in release.items() if k != "reason"})
+            items[key] = {**{k: v for k, v in item.items() if k != "rejected"},
+                          "ruled_out": [[r["guid"], r["reason"]] for r in item.get("rejected", [])]}
+        self.write(config.STATE_FILE, {**{k: v for k, v in self.state.items() if k not in ("events", "history")},
+                                       "items": items, "ruled_out": ruled_out})
+        newest = (self.state["events"][:1], self.state["history"][:1])
+        if newest != self.kept:
+            self.write(config.HISTORY_FILE, {k: self.state[k] for k in ("events", "history")})
+            self.kept = newest
+
+    @staticmethod
+    def write(path, data):
+        tmp = path + ".tmp"
+        # Only for the owner: a download link can hold a key of the user at an indexer.
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump(self.state, f)
+            json.dump(data, f)
         os.chmod(tmp, 0o600)  # a .tmp left behind keeps the mode it was made with
-        os.replace(tmp, config.STATE_FILE)
+        os.replace(tmp, path)
 
     def log(self):
         """The whole log, for the Log page."""
@@ -223,7 +279,7 @@ class Hunter:
         hours, days = config.SEARCH_INTERVAL_HOURS * 3600, config.BACKUP_INTERVAL_DAYS * 86400
         searched = self.state["searched"]
         open_games = [g for g in self.games if any(not i["ignored"] and not i["grab"] for i in self.items_of(g))]
-        oldest = min((searched.get(g, 0) for g in open_games), default=None)
+        due = min((self.turn(g) for g in open_games), default=None)
         queued = any(i.get("grab") for i in self.state["items"].values())
         unplaced = config.IMPORT_COMPLETED and bool(self.unplaced())
         watched = (done.get("downloads", {}).get("last", 0) + config.WATCH_SECONDS)
@@ -238,8 +294,9 @@ class Hunter:
             "health": (every_round, next_round, "The library, every indexer and every download client"),
             "library": (every_round, next_round, "What your library has and misses"),
             "rss": (every_round, next_round, "The newest posts of your indexers, held against what is missing"),
-            "search": (hours, None if oldest is None else after(oldest + hours),
-                       "Every game that misses something, by name; a game is searched when its turn comes"),
+            "search": (hours, None if due is None else after(due),
+                       "Every game that misses something, by name; a game is searched when its turn comes: at once when it "
+                       "misses something new, and later each time that nothing new was found, up to a week"),
             "downloads": (config.WATCH_SECONDS, watched if queued else None, "Only while something is in the queue"),
             "import": (config.WATCH_SECONDS, watched if unplaced else None,
                        "Finished downloads that are not in the folder of their game yet: their folders are looked at again, "
@@ -519,6 +576,8 @@ class Hunter:
                 arrived.append(f"Arrived: {self.label(gone)} is now in the library")
                 self.arrive(gone, gone["grab"])
         for key, facts in wanted.items():
+            if key not in items or items[key].get("latest_version") != facts.get("latest_version"):
+                self.search_soon(facts["game_id"])  # it misses something new
             item = items.setdefault(key, {
                 "key": key, "candidates": [], "blocked": [], "ignored": False,
                 "grab": None, "first_seen": int(time.time())})
@@ -679,6 +738,8 @@ class Hunter:
         entry = {"at": int(time.time()), "kind": kind, "game_id": item["game_id"], "name": item["name"],
                  "what": self.what(item), "title": title, **more}
         self.state["history"] = [entry] + self.state.get("history", [])[:MAX_HISTORY - 1]
+        if broken_archive(entry):
+            self.broken[release_line(title)] += 1
 
     def arrive(self, item, grab, note=""):
         """Remember that what was sent is now in the library, for the panel."""
@@ -713,13 +774,17 @@ class Hunter:
     def awaits(self, item):
         """Does this item wait for a choice? Not if every release it has was sent before. A
         DLC pack does not while every missing DLC of its game is already on its way: the pack
-        would bring the same."""
+        would bring the same. Nor does a DLC while a pack is on its way."""
         if item["ignored"] or item["grab"] or not self.untried(item):
             return False
         if item["type"] == "dlcpack":
             dlc = [i for i in self.items_of(item["game_id"]) if i["type"] == "dlc"]
             return not dlc or not all(i["grab"] for i in dlc)
-        return True
+        return not self.pack_coming(item)
+
+    def pack_coming(self, item):
+        """Is this a DLC of a game for which a DLC pack is on its way?"""
+        return item["type"] == "dlc" and bool((self.state["items"].get(item["game_id"] + ":pack") or {}).get("grab"))
 
     # ------------------------------------------------------------ judging
 
@@ -804,7 +869,9 @@ class Hunter:
         True if it is a new candidate."""
         if release["guid"] in item["blocked"]:
             return False
-        if any(c["guid"] == release["guid"] for c in item["candidates"]):
+        known = next((c for c in item["candidates"] if c["guid"] == release["guid"]), None)
+        if known:
+            known["downloadUrl"] = release.get("downloadUrl") or known.get("downloadUrl")  # it may have been kept without
             return False
         if self.failed_before(item, release):
             return False
@@ -825,7 +892,7 @@ class Hunter:
             # another game, and not what simply belongs under another item of this game.
             if result.known and not result.reason.startswith(ELSEWHERE) \
                     and not any(matcher.same_release(r["title"]) == same for r in rejected):
-                rejected.append({**{k: release.get(k) for k in RELEASE_FIELDS}, "reason": result.reason})
+                rejected.append({**without_link(release), "reason": result.reason})
                 rejected.sort(key=published_ordinal, reverse=True)
                 del rejected[MAX_REJECTED:]
             return False
@@ -837,7 +904,7 @@ class Hunter:
             item["candidates"].remove(twin)
         rejected[:] = [r for r in rejected if matcher.same_release(r["title"]) != same]
         item["candidates"].append(result)
-        item["candidates"].sort(key=best_first)
+        item["candidates"].sort(key=lambda c: best_first(c, self.broken))
         del item["candidates"][MAX_CANDIDATES:]
         return result in item["candidates"] and not twin
 
@@ -939,66 +1006,135 @@ class Hunter:
             elif not self.state["services"].get(name, {}).get("ok"):
                 self.provider("INDEXERS", indexer, True, "answers")
 
+    def turn(self, game_id):
+        """When a game is searched by name again: after the interval of the settings, and after
+        twice as long each time that found nothing new, up to a week. New posts are held against
+        it every round, and what it misses anew is searched at once (see search_soon)."""
+        hours = config.SEARCH_INTERVAL_HOURS
+        doubled = 2 ** min(10, max(0, self.state["quiet"].get(game_id, 0) - 1))
+        return self.state["searched"].get(game_id, 0) + min(hours * doubled, max(hours, MAX_QUIET_HOURS)) * 3600
+
+    def search_soon(self, game_id):
+        """The next round searches this game by name."""
+        self.state["searched"].pop(game_id, None)
+        self.state["quiet"].pop(game_id, None)
+
+    def bare(self, game_id):
+        """What a game misses that has no release to send. A DLC pack is no loss: it is another
+        way to get the DLC."""
+        return [i for i in self.items_of(game_id)
+                if i["type"] != "dlcpack" and not i["ignored"] and not i["grab"] and not self.untried(i)]
+
+    def other_queries(self, game_id, name):
+        """Other words to find the releases of a game with, when its name found nothing for
+        something it misses. The name with "nsw": an indexer gives at most 100 releases, and those
+        of a big game are mostly for other platforms. The title IDs of what is missing. And the
+        name without its subtitle. At most OTHER_QUERIES a turn, the others in the next turns."""
+        ids = [i.get("dlc_id") or (game_id if i["type"] == "game" else game_id[:13] + "800") for i in self.bare(game_id)]
+        short = matcher.search_term(re.split(r":| [-–—] ", self.games[game_id].name)[0])
+        queries = [f"{name} nsw" if name else "", *ids, short if len(short.split()) > 1 else ""]
+        queries = [q for q in dict.fromkeys(queries) if q and q != name]
+        start = self.state["quiet"].get(game_id, 0) * OTHER_QUERIES % len(queries) if len(queries) > OTHER_QUERIES else 0
+        return (queries[start:] + queries[:start])[:OTHER_QUERIES]
+
+    async def ask_indexers(self, query, protocol=None):
+        """The releases of every indexer for a query. ServiceError if not one of them answers."""
+        found, errors = await indexers.search_all(self.session, query, protocol)
+        self.heard(errors)
+        if errors and len(errors) == len(config.indexers()):
+            raise clients.ServiceError(next(iter(errors.values())))  # nobody answered: no use going on
+        return found
+
     async def search_game(self, game_id, words=None, protocol=None):
         """Search the indexers for one game: by its name, or with words of the user's own (for
-        releases that are not named after the game). Returns how many new candidates."""
+        releases that are not named after the game). If its name finds nothing for something it
+        misses, it is searched in other ways right after that. Returns how many new candidates."""
         game = self.games.get(game_id)
         if game is None:
             return 0
         update_id = game_id[:13] + "800"
         # "Dungeons 4 - Nintendo Switch Edition": its releases are named "Dungeons 4 ...".
-        queries = [words] if words else [" ".join(matcher.without_platform(matcher.search_term(game.name).split())) or update_id]
+        name = " ".join(matcher.without_platform(matcher.search_term(game.name).split()))
+        queries = [words] if words else [name or update_id]
         if not words and config.SEARCH_BY_TITLE_ID and update_id not in queries:
             queries.append(update_id)
         releases = []
         for query in queries:
-            found, errors = await indexers.search_all(self.session, query, protocol)
-            self.heard(errors)
-            if errors and len(errors) == len(config.indexers()):
-                raise clients.ServiceError(next(iter(errors.values())))  # nobody answered: no use going on
-            releases += found
+            releases += await self.ask_indexers(query, protocol)
         found = self.process(releases, [game_id])
+        for query in [] if words else self.other_queries(game_id, name):
+            if query in queries or not self.bare(game_id):
+                continue
+            more = await self.ask_indexers(query, protocol)
+            queries.append(query)
+            releases += more
+            found += self.process(more, [game_id])
         logs.debug(f"Searched {queries}: {len(releases)} releases, {found} new candidate(s) for {game.name or game_id}")
         if words or protocol:
             return found  # the turn of this game in the searches by name stays what it was
         self.state["searched"][game_id] = int(time.time())
+        self.state["quiet"][game_id] = 0 if found else self.state["quiet"].get(game_id, 0) + 1
         for item in self.items_of(game_id):
             item["last_search"] = int(time.time())
             item["last_results"] = len(releases)
         return found
 
+    async def each(self, game_ids, work):
+        """Do `work` (called with a number from 1 and a game id) for these games, a few at a time,
+        with the delay of the settings after each. It stops when no indexer answers. Returns how
+        many were done."""
+        todo, done = list(enumerate(game_ids, 1)), 0
+
+        async def line():
+            nonlocal done
+            while todo:
+                n, game_id = todo.pop(0)
+                try:
+                    await work(n, game_id)
+                except clients.ServiceError:
+                    todo.clear()  # heard() has said which do not answer
+                    return
+                done += 1
+                if todo:
+                    await asyncio.sleep(config.SEARCH_DELAY_SECONDS)
+
+        await asyncio.gather(*(line() for _ in range(SEARCHES_AT_ONCE)))
+        return done
+
     async def backlog(self):
-        """Search by name for every game whose last search is longer ago than the interval."""
-        due = time.time() - config.SEARCH_INTERVAL_HOURS * 3600
-        searched = self.state["searched"]
+        """Search by name for every game whose turn it is (see turn)."""
+        now, searched = time.time(), self.state["searched"]
         queue = sorted(
             (g for g in self.games
-             if searched.get(g, 0) < due
+             if self.turn(g) < now
              and any(not i["ignored"] and not i["grab"] for i in self.items_of(g))),
             key=lambda g: searched.get(g, 0))
         if config.BACKLOG_PER_RUN > 0:
             queue = queue[:config.BACKLOG_PER_RUN]
-        for n, game_id in enumerate(queue):
-            if n:
-                await asyncio.sleep(config.SEARCH_DELAY_SECONDS)
+
+        async def work(n, game_id):
             if game_id not in self.games:
-                continue
-            self.status["phase"] = f"searching {n + 1}/{len(queue)}: {self.games[game_id].name or game_id}"
+                return
+            shown = self.games[game_id].name or game_id
+            self.status["phase"] = f"searching {n}/{len(queue)}: {shown}"
             try:
                 await self.search_game(game_id)
             except clients.ServiceError:
-                return n  # no indexer answers; heard() has said which
+                raise
             except Exception as e:  # noqa: BLE001
-                self.skip(self.games[game_id].name or game_id, e)
+                self.skip(shown, e)
                 self.state["searched"][game_id] = int(time.time())  # again after the interval, not every round
             else:
-                if self.working("DOWNLOAD_CLIENTS") and self.round_sent < config.MAX_GRABS_PER_RUN:
-                    # Sent at once, not after the searches of every other game of a long round.
-                    self.round_sent += await self.auto_grab(game_id, config.MAX_GRABS_PER_RUN - self.round_sent)
+                async with self.sender:
+                    if self.working("DOWNLOAD_CLIENTS") and self.round_sent < config.MAX_GRABS_PER_RUN:
+                        # Sent at once, not after the searches of every other game of a long round.
+                        self.round_sent += await self.auto_grab(game_id, config.MAX_GRABS_PER_RUN - self.round_sent)
             self.save()  # a long first round: keep what was found so far
-        if queue:
-            self.event(f"Searched {len(queue)} game(s) by name")
-        return len(queue)
+
+        done = await self.each(queue, work)
+        if queue and done == len(queue):
+            self.event(f"Searched {done} game(s) by name")
+        return done
 
     # ------------------------------------------------------------ sending
 
@@ -1018,6 +1154,8 @@ class Hunter:
         # The same usenet release from another indexer is the same post: it leaves with it.
         item["candidates"] = [c for c in item["candidates"] if not self.failed_before(item, c)]
         item["grab"] = None
+        if not self.untried(item):
+            self.search_soon(item["game_id"])  # nothing is left to send in its place
         self.event(text, "warn")
         return text
 
@@ -1224,6 +1362,11 @@ class Hunter:
         folder = done[0]["folder"]
         grab.update(imported=int(time.time()), imported_to=folder)
         grab.pop("import_error", None)
+        for other in self.items_of(item["game_id"]):  # what this download was sent for as well (see grab)
+            same = other["grab"] or {}
+            if same is not grab and grab.get("client_id") and (same.get("client"), same.get("client_id")) == (grab.get("client"), grab["client_id"]):
+                same.update(imported=grab["imported"], imported_to=folder)
+                same.pop("import_error", None)
         more = f" ({len(left)} file(s) of the game itself left in the download)" if left else ""
         clutter = importer.patterns(config.CLEANUP_EXTENSIONS)
         if (config.DELETE_EMPTY_FOLDERS or clutter) and any(d["how"] == "moved" for d in done):
@@ -1523,16 +1666,16 @@ class Hunter:
         return done
 
     async def search_games(self, game_ids, protocol=None):
-        """Search some games by name, one after the other, as the backlog does."""
-        for n, game_id in enumerate(game_ids):
-            if n:
-                await asyncio.sleep(config.SEARCH_DELAY_SECONDS)
+        """Search some games by name, as the backlog does."""
+        async def work(n, game_id):
             try:
                 await self.search_game(game_id, protocol=protocol)
             except clients.ServiceError:
-                break  # no indexer answers; heard() has said which
+                raise
             except Exception as e:  # noqa: BLE001
                 self.skip(game_id, e)
+
+        await self.each(game_ids, work)
         self.save()
         await self.send_now()
 
@@ -1687,6 +1830,19 @@ class Hunter:
             return None  # a whole game of the wishlist waits for a click, unless asked otherwise
         return best
 
+    async def with_link(self, item, release):
+        """A release that was kept without its download link (see without_link), with the link
+        its indexer gives now: searched by its title, and else by the name of its game."""
+        if release["source"] == tg.SOURCE:
+            return {**release, "downloadUrl": release["guid"]}
+        for query in (release["title"], matcher.search_term(item["name"])):
+            found, errors = await indexers.search_all(self.session, query, release.get("protocol") or "usenet")
+            self.heard(errors)
+            twin = next((r for r in found if r["guid"] == release["guid"]), None)
+            if twin:
+                return {**release, **{k: twin.get(k) for k in ("downloadUrl", "source", "indexerId")}}
+        return release  # what sends it says that there is no link
+
     async def grab(self, key, guid, auto=False):
         item = self.state["items"].get(key)
         # Also what fell off or failed before can be sent: the user may know better.
@@ -1698,7 +1854,20 @@ class Hunter:
         if busy and not busy.get("imported"):
             # One download is followed per item: a second one would leave the first unseen in the client.
             raise clients.ServiceError(f"{busy['title']} is in the queue for this already: take it out of the queue first")
+        # A release that names more DLC of this game is a release of each of them: downloaded once.
+        shared = next((i["grab"] for i in self.items_of(item["game_id"]) if (i.get("grab") or {}).get("guid") == guid
+                       and not i["grab"].get("imported")), None)
+        if shared:
+            item["grab"] = {**shared, "auto": auto, "local_version": item.get("local_version", 0),
+                            "dlc_missing": item.get("dlc_missing", 0)}
+            item["ask"] = None
+            item["sent"] = [*(g for g in item.get("sent") or [] if g != guid), guid]
+            self.event(f"On its way already, also for {self.label(item)}: {shared['title']}", "grab")
+            self.save()
+            return
         candidate = {**candidate, "source": candidate.get("source") or self.legacy_source()}
+        if not candidate.get("downloadUrl"):
+            candidate = await self.with_link(item, candidate)
         try:
             client, client_id = await downloads.send(self.session, candidate)
         except clients.ServiceError:
@@ -1737,7 +1906,8 @@ class Hunter:
         """Automatic Download: send what may go out without a click, at most `budget` releases
         (MAX_GRABS_PER_RUN). game_id: only for that game. Returns how many were sent."""
         sent, budget = 0, config.MAX_GRABS_PER_RUN if budget is None else budget
-        for item in list(self.state["items"].values()):
+        # A pack for more than one missing DLC goes first: then those DLC need no download of their own.
+        for item in sorted(self.state["items"].values(), key=lambda i: i["type"] != "dlcpack" or i.get("dlc_missing", 0) < 2):
             if game_id and item["game_id"] != game_id:
                 continue
             candidate = self.automatic(item)
@@ -2129,6 +2299,7 @@ class Hunter:
         shown["candidates"] = [{k: v for k, v in c.items() if k not in hidden} for c in listed]
         shown["rejected"] = [{k: v for k, v in r.items() if k not in hidden} for r in item.get("rejected", [])]
         shown["failed"] = [{k: v for k, v in f.items() if k not in hidden} for f in item.get("failed", [])]
+        shown["next_search"] = int(self.turn(item["game_id"]))
         if item["type"] == "update":
             shown["ladder"] = self.ladder_text(item["game_id"])
         if item["type"] == "game":
@@ -2141,6 +2312,8 @@ class Hunter:
             shown["status"] = "sent"
         elif self.awaits(item):
             shown["status"] = "review"
+        elif self.pack_coming(item):
+            shown["status"] = "covered"
         elif item["candidates"] and not fresh:
             shown["status"] = "tried"  # every release it has was sent before
         elif item["candidates"]:

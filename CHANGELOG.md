@@ -2,6 +2,25 @@
 
 All changes per version. The version number is in `app/version.py`; each version has a section here and a release on GitHub.
 
+## [3.31.0] - 2026-12-22
+
+### Security
+
+- The API key of an indexer is no longer in the links of the state file. It is filled in when a link is followed, and taken out of the state file of an earlier version. Backups made before this version still hold it. Every backup also holds the settings with their keys: a backup password encrypts it.
+
+### Added
+
+- When the name of a game finds nothing for something it misses, it is searched in other ways right after that: the name with "nsw", the title IDs of what is missing, and the name without its subtitle. At most four a turn; the others take the next turns.
+- A release that names more than one DLC counts for each of them, and is downloaded once.
+- "Season Pass" and "Expansion Pass" count as a DLC pack. A pack that says it holds every DLC ("All DLC", or "+ 12 DLC" for a game with 12) scores 8. While a pack is on its way, the DLC of that game are shown as covered and are not sent one by one.
+
+### Changed
+
+- Searches by name run three at a time. A game that misses something new is searched in the next round. A game for which nothing new is found is searched after the interval of the settings, then after twice as long each time, up to a week. New posts are still held against every game in every round.
+- When the last release of an update or DLC fails, the next round searches its game again.
+- Of releases with the same score and version, the ones of a group whose archives were broken before go last. "SUXXORS" and "SUXXORS-FTP" are counted apart.
+- The state file is much smaller. The Events and the History are in a file of their own, history.json, which is in the backups too. A release that was ruled out is kept once, not again with every DLC of its game, and without its download link: that is looked up when you send it after all.
+
 ## [3.30.3] - 2026-11-29
 
 ### Fixed

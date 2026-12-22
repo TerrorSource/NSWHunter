@@ -48,6 +48,7 @@ TZ = env("TZ", "Etc/UTC")
 DATA_DIR = env("DATA_DIR", "/config")
 PORT = int(number("PORT", 3033))
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
+HISTORY_FILE = os.path.join(DATA_DIR, "history.json")  # the Events and the History of the panel
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 SESSIONS_FILE = os.path.join(DATA_DIR, "sessions.json")
 VERSIONS_FILE = os.path.join(DATA_DIR, "titledb-versions.json")

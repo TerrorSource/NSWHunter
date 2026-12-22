@@ -25,6 +25,7 @@ VERSIONED = 0.7  # ... and does have a version above 1.0.0: it can be an update 
 WHOLE_GAME = 0.75  # an "update" as big as the game itself: the game is probably in it
 ODD_SIZE = 0.8  # an update many times bigger or smaller than the one in the library
 PACK = 0.55  # a pack of DLC that does not say which DLC
+WHOLE_PACK = 0.85  # ... and one that says it holds all of them
 UNLOCKER = 0.35  # a "DLC Unlocker": a small file that opens DLC, not the DLC as the library counts it
 UNLOCKER_WORDS = {"unlocker", "unlockers", "unlock"}
 CRACK = 0.9  # an update with a crack holds changed files
@@ -79,6 +80,12 @@ SWITCH_WORDS = {"nsw", "switch", "nsp", "nsz", "xci", "xcz", "eshop", "nx"}
 UNMARKED = 0.85  # a title that names no platform at all
 CRACK_WORDS = {"crack", "cracked"}
 DLC_WORDS = {"dlc", "dlcs", "addon", "addons"}
+# A pass is DLC without the word, and these words say that a release holds more DLC, not which.
+PASS_RE = re.compile(r"(?<![0-9a-z])(season|expansion|year \d|dlc)[ ._-]?pass(es)?(?![0-9a-z])")
+PACK_WORDS = {"season", "expansion", "pass", "passes", "all", "collection", "bundle", "set"}
+# "All DLC", "DLC Collection"; and "+ 12 DLC". Without the plus it can be a sequel ("Splatoon 2 DLC").
+ALL_DLC_RE = re.compile(r"(?<![0-9a-z])(all[ ._-]+dlcs?|dlcs?[ ._-]+collection|complete[ ._-]+dlcs?)(?![0-9a-z])")
+DLC_COUNT_RE = re.compile(r"(?:\+|[(\[]|\band\b|\bwith\b|\bincl(?:uding|udes)?\b)[ ._-]*(\d{1,3})[ ._-]*dlcs?(?![0-9a-z])")
 BUNDLE_WORDS = {"base", "incl", "including", "includes", "plus", "with", "and"}
 # Words that say nothing about which game it is: platform, format, region, language, scene tags.
 NOISE = UPDATE_WORDS | DLC_WORDS | BUNDLE_WORDS | {
@@ -436,6 +443,9 @@ def _evaluate(game, title, published, vermap, want, dlc, seen, only_version, siz
             rest_toks = tokens(rest)
             limit = _marker_offset(rest, rest_toks)
             gap = [t for t, s, _ in rest_toks if s < limit]
+            count = DLC_COUNT_RE.search(rest)
+            if gap and count and gap[0] == count.group(1):
+                gap = gap[1:]  # "Game + 12 DLC" is no sequel
             # Tags in brackets before the name ("[NSW] Game") say nothing about the game.
             before = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", text[:toks[at][1]])
             prefix = [t for t, _, _ in tokens(before) if not _is_noise(t)]
@@ -503,6 +513,8 @@ def _evaluate(game, title, published, vermap, want, dlc, seen, only_version, siz
         return _evaluate_game(text, rest, words, kind, own_ids, name_match, extras, reasons,
                               bool(outside & SWITCH_WORDS), size, min_game)
     if want in ("dlc", "dlcpack"):
+        if kind == "unknown" and PASS_RE.search(rest):
+            kind = "dlc"
         return _evaluate_dlc(game, dlc, text, own_ids, kind, name_match, extras, reasons,
                              bool(outside & SWITCH_WORDS), pack=want == "dlcpack")
     if kind == "dlc":
@@ -707,27 +719,33 @@ def _evaluate_dlc(game, dlc, text, own_ids, kind, name_match, extras, reasons, s
     words = {t for t, _, _ in tokens(text)}
     own = [] if pack else _dlc_words(game, (dlc or {}).get("name", ""))
     mine = _named(words, own)
+    # What the names of the DLC say that are in the title as a whole: "Cyrax + Conan DLC" is both.
+    full = [d.get("name", "") for d in game.dlc if _named(words, _dlc_words(game, d.get("name", "")))[0] == 1]
     # A game can have twenty DLCs with almost the same name ("Commentary - Dutch", "... -
     # Spanish"). A release that names another one better is that other one.
     others = [(_named(words, _dlc_words(game, other.get("name", ""))), other.get("name", ""))
               for other in game.dlc if pack or str(other.get("id", "")).upper() != dlc_id]
     rival = max(others, default=((0.0, 0), ""))
-    if rival[0][0] >= NAMED and rival[0] > mine:
+    also = mine[0] == 1 and bool(set(own) - set(_dlc_words(game, rival[1])))
+    if rival[0][0] >= NAMED and rival[0] > mine and not also:
         return Rejection(f"is another DLC of this game: {rival[1]}")
     # Words of the DLC's name between the game's name and "DLC" are not extra words.
-    whole = _dlc_words(game, (dlc or {}).get("name", ""), telling=False)
-    left = [e for e in extras if e not in whole]
+    whole = {t for name in [(dlc or {}).get("name", ""), *full] for t in _dlc_words(game, name, telling=False)}
+    left = [e for e in extras if e not in whole and not (pack and e in PACK_WORDS)]
     reasons = ["extra words in the title: " + " ".join(left)] if left else ["name matches"]
     if pack:
         # "DLC Unlocker", "DLC Pack": listed once per game, not under every missing DLC.
         if mine[0] >= NAMED or rival[0][0] >= NAMED:
             return Rejection("names one DLC: listed under that DLC")
         unlocker = bool(words & UNLOCKER_WORDS)
-        chance = UNLOCKER if unlocker else PACK
+        count = DLC_COUNT_RE.search(text)
+        complete = bool(ALL_DLC_RE.search(text) or count and len(game.dlc) <= int(count.group(1)))
+        chance = UNLOCKER if unlocker else WHOLE_PACK if complete else PACK
         reasons.append("a DLC unlocker: a small file that opens DLC, which your library may not count as the DLC it misses"
-                       if unlocker else "pack with DLC of this game; cannot tell which are in it")
+                       if unlocker else "says it holds every DLC of this game" if complete
+                       else "pack with DLC of this game; cannot tell which are in it")
     elif mine[0] >= NAMED:
-        only = rival[0] < mine
+        only = rival[0] < mine or also
         chance = 0.85 if only else 0.6
         reasons.append("the title names the DLC" + ("" if only else "; also fits another DLC"))
     else:
