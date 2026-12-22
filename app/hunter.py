@@ -104,9 +104,11 @@ def release_group(title):
 
 
 def release_line(title):
-    """The group of a release with where it was posted from: "SUXXORS-FTP" of "... NSW-SUXXORS-FTP".
-    The same release is often posted twice, and only one of the two has a sound archive."""
-    return (release_group(title) or "") + ("-FTP" if re.search(r"(?i)-ftp$", title.strip()) else "")
+    """The group of a release with how it was posted: "SUXXORS-FTP" of "... NSW-SUXXORS-FTP", and
+    "SUXXORS extracted" of "... NSW-SUXXORS  extracted". The same release is often posted more than
+    once, and not each of them has a sound archive."""
+    ftp, extracted = re.search(r"(?i)(-ftp)?\W*(extracted\W*)?$", title[-40:]).groups()
+    return (release_group(title) or "") + ("-FTP" if ftp else "") + (" extracted" if extracted else "")
 
 
 def priority_of(release):
@@ -769,8 +771,10 @@ class Hunter:
         if (release.get("protocol") or "usenet") != "usenet":
             return 0
         title = release["title"].strip()
+        if release_line(title) != release_group(title):
+            return 0  # such a second post itself, or one posted in another way
         if not self.sent_of[release_line(title + "-FTP")] or self.risk(title) <= self.risk(title + "-FTP"):
-            return 0  # also what is such a second post itself
+            return 0
         second = matcher.same_release(title + "-FTP")
         if any(matcher.same_release(r["title"]) == second for part in ("candidates", "rejected", "failed") for r in item.get(part, [])):
             return 0  # it came already, and was sent or fell off

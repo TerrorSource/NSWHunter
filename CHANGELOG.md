@@ -2,6 +2,12 @@
 
 All changes per version. The version number is in `app/version.py`; each version has a section here and a release on GitHub.
 
+## [3.32.1] - 2026-12-22
+
+### Fixed
+
+- Releases whose title ends in "extracted" are counted apart from the other releases of their group. They rarely fail, so they made the first posts of that group look better than they are, and Automatic Download did not wait for the "-FTP" post.
+
 ## [3.32.0] - 2026-12-22
 
 ### Added
